@@ -6,7 +6,7 @@ from matplotlib.patches import Rectangle
 
 
 def plot_logs_avg_latency(dfs, scenario, domains, show_if_remote=True, max_rounds=7,
-                          ax=None, draw_legend=True):
+                          ax=None, draw_legend=True, agg='mean'):
     """
     Plots the per-client average execution time for each epoch (grouped bars).
     - One bar group per epoch, one bar per client; the hatched portion of a bar
@@ -18,15 +18,16 @@ def plot_logs_avg_latency(dfs, scenario, domains, show_if_remote=True, max_round
 
     If 'ax' is given, the bars are drawn on it (no new figure is created) so the
     plot can be embedded in a multi-panel figure; 'draw_legend' toggles the
-    per-axes legend. Returns (avg_all_files, legend_elements, max_data_height).
+    per-axes legend. 'agg' is the per-epoch statistic of the bar heights
+    ('mean' or 'median'). Returns (avg_all_files, legend_elements, max_data_height).
     """
     try:
         # Concatenate the per-client dataframes
         full_df = pd.concat(dfs, keys=range(1, len(dfs) + 1), names=['FileID', None])
         full_df = full_df.reset_index(level=0)
 
-        avg_all_files = full_df.groupby('Group')['Duration'].mean().rename('Avg_All')
-        avg_per_file = full_df.groupby(['Group', 'FileID'])['Duration'].mean().unstack(fill_value=np.nan)
+        avg_all_files = full_df.groupby('Group')['Duration'].agg(agg).rename('Avg_All')
+        avg_per_file = full_df.groupby(['Group', 'FileID'])['Duration'].agg(agg).unstack(fill_value=np.nan)
 
         plot_df = pd.merge(avg_all_files, avg_per_file, left_index=True, right_index=True)
 

@@ -1,13 +1,16 @@
-"""Plot Ermes (eventual/sequential) latency next to the Enoki traces.
+"""Plot Ermes (sequential/eventual) latency next to the Enoki traces.
 
-For each subfolder of data/enoki_comparison/ (eventual, sequential), the Ermes
-archive is parsed with data_processor and compared with the Enoki cloud-state
-and replicated-state traces from data/enoki/. Six series are drawn: Ermes
-writer/reader, Enoki cloud writer/reader, Enoki replicated writer/reader.
+A single figure combines the Ermes runs in data/enoki_comparison/{sequential,
+eventual}/ (parsed with data_processor) with the Enoki cloud-state and
+replicated-state traces from data/enoki/. Styling follows
+micro_bench/round_graph_generator.py: color and marker identify the system,
+the line style the Ermes consistency mode (sequential '-', eventual '--';
+Enoki lines are always solid),
+and hollow markers identify the reading client.
 
-Latency is averaged over fixed time windows (--bucket-seconds, default: the
-15 s client round) measured from each experiment's first request, and drawn
-either as grouped bars (plots.latency.plot_logs_avg_latency) or as lines.
+Latency is averaged over fixed time windows (--bucket-seconds, default: one
+15 s client round) measured from each experiment's first request; the x axis
+is expressed in epochs (window start / 15 s, numbered from 1).
 """
 
 import argparse
@@ -19,20 +22,30 @@ from pathlib import Path
 
 import matplotlib.pyplot as plt
 import pandas as pd
-from matplotlib.lines import Line2D
+from matplotlib.ticker import MaxNLocator
 
 sys.dont_write_bytecode = True
 
 import config
 import data_processor
 import enoki
-from plots import latency
 
 
-CONSISTENCY_MODELS = ("eventual", "sequential")
+CONSISTENCY_MODELS = ("sequential", "eventual")
 OUTPUT_NAME = "execution_time_analysis"
-# Same Okabe-Ito order used by plots.latency, so both modes share colors.
-OKABE_ITO = ["#0072B2", "#E69F00", "#009E73", "#D55E00", "#CC79A7", "#56B4E9", "#F0E442"]
+EPOCH_SECONDS = data_processor.ROUND_DURATION_S
+
+# Okabe-Ito colorblind-safe palette (same as the round graphs)
+ARCH_STYLE = {
+    "Ermes":            {"color": "#0072B2", "marker": "^"},
+    "Enoki-Cloud":      {"color": "#E69F00", "marker": "o"},
+    "Enoki-Replicated": {"color": "#009E73", "marker": "s"},
+}
+MODE_LINESTYLE = {"sequential": "-", "eventual": "--"}  # Enoki (no mode) -> '-'
+
+LABEL_FONTSIZE = 16
+TICK_FONTSIZE = 14
+MAX_MARKERS_PER_LINE = 20
 
 
 def load_ermes_dataframes(archive: Path, bucket_seconds: float) -> list[pd.DataFrame]:
@@ -73,8 +86,6 @@ def load_enoki_dataframes(archive: Path, bucket_seconds: float) -> list[pd.DataF
         result.append(pd.DataFrame({
             "Group": (trace["elapsed_s"] // bucket_seconds).round().astype(int),
             "Duration": trace["latency_ms"],
-            "EntryHost": f"enoki-{kind}",
-            "Is_Local": True,
         }))
     return result
 
@@ -86,80 +97,87 @@ def find_single_zip(directory: Path) -> Path:
     return archives[0]
 
 
-def draw_bars(ax, consistency, dfs, labels, max_groups, bucket_seconds):
-    result = latency.plot_logs_avg_latency(
-        dfs, f"enoki_comparison_{consistency}", config.domains,
-        max_rounds=max_groups, ax=ax, draw_legend=False,
-    )
-    if result is None:
-        raise RuntimeError(f"Unable to generate the {consistency} bar plot")
+def collect_series(data_dir: Path, bucket_seconds: float) -> list[dict]:
+    """Return one entry per line: architecture, mode, role and its dataframe."""
+    series = []
+    for mode in CONSISTENCY_MODELS:
+        archive = find_single_zip(data_dir / "enoki_comparison" / mode)
+        print(f"Processing {archive}...")
+        writer, reader = load_ermes_dataframes(archive, bucket_seconds)
+        series += [
+            {"arch": "Ermes", "mode": mode, "role": "writer", "df": writer},
+            {"arch": "Ermes", "mode": mode, "role": "reader", "df": reader},
+        ]
 
-    _, legend_elements, _ = result
-    for element, label in zip(legend_elements, labels):
-        element.set_label(label)
+    enoki_archives = {}
+    for experiment_type, archive in enoki.find_archives(data_dir / "enoki"):
+        if experiment_type in enoki_archives:
+            raise ValueError(f"More than one Enoki {experiment_type} archive found")
+        enoki_archives[experiment_type] = archive
+    for experiment_type in ("cloud", "replicated"):
+        if experiment_type not in enoki_archives:
+            raise ValueError(f"Missing Enoki {experiment_type} archive")
+        print(f"Processing {enoki_archives[experiment_type]}...")
+        writer, reader = load_enoki_dataframes(enoki_archives[experiment_type], bucket_seconds)
+        arch = f"Enoki-{experiment_type.capitalize()}"
+        series += [
+            {"arch": arch, "mode": None, "role": "writer", "df": writer},
+            {"arch": arch, "mode": None, "role": "reader", "df": reader},
+        ]
+    return series
 
-    if bucket_seconds != data_processor.ROUND_DURATION_S:
-        ax.set_xlabel(f"Time window ({bucket_seconds:g} s)", fontsize=16)
-    # Thin the tick labels when there are many windows.
-    ticks = ax.get_xticks()
-    step = max(1, math.ceil(len(ticks) / 20))
-    for i, tick_label in enumerate(ax.get_xticklabels()):
-        tick_label.set_visible(i % step == 0)
-    return legend_elements
 
+def plot_comparison(series: list[dict], output_dir: Path, bucket_seconds: float,
+                    max_epochs: float, legend_kwargs=None) -> Path:
+    if legend_kwargs is None:
+        legend_kwargs = dict(loc="best")
 
-def draw_lines(ax, dfs, labels, max_groups, bucket_seconds):
-    legend_elements = []
-    for i, (df, label) in enumerate(zip(dfs, labels)):
-        series = df.groupby("Group")["Duration"].mean().sort_index()
-        series = series[series.index < max_groups]
-        color = OKABE_ITO[i % len(OKABE_ITO)]
-        ax.plot(series.index * bucket_seconds, series.values, color=color, linewidth=2,
-                marker="o" if len(series) <= 30 else None, markersize=4)
-        legend_elements.append(Line2D([0], [0], color=color, linewidth=2, label=label))
+    fig, ax = plt.subplots(figsize=(6, 4))
+    fig.patch.set_facecolor("white")
+
+    max_groups = math.ceil(max_epochs * EPOCH_SECONDS / bucket_seconds)
+    for entry in series:
+        latency = entry["df"].groupby("Group")["Duration"].mean().sort_index()
+        latency = latency[latency.index < max_groups]
+        epochs = 1 + latency.index * bucket_seconds / EPOCH_SECONDS
+
+        style = ARCH_STYLE.get(entry["arch"], {"color": "tab:gray", "marker": "d"})
+        linestyle = MODE_LINESTYLE.get(entry["mode"], "-")
+        label = f"{entry['arch']} {entry['role']}"
+        if entry["mode"]:
+            label += f" [{entry['mode']}]"
+
+        ax.plot(epochs, latency.values, label=label, color=style["color"],
+                marker=style["marker"], linestyle=linestyle,
+                linewidth=2, markersize=6,
+                # Hollow markers for the reading client
+                markerfacecolor="white" if entry["role"] == "reader" else style["color"],
+                markevery=max(1, math.ceil(len(latency) / MAX_MARKERS_PER_LINE)))
+
+    ax.set_xlabel("Epoch", fontsize=LABEL_FONTSIZE)
+    ax.set_ylabel("Latency (ms)", fontsize=LABEL_FONTSIZE)
+    ax.tick_params(axis="both", labelsize=TICK_FONTSIZE)
 
     ax.set_facecolor("white")
+    ax.yaxis.grid(True, color="#cccccc", linewidth=0.6)
+    ax.xaxis.grid(False)
     ax.set_axisbelow(True)
-    ax.yaxis.grid(True, color="#cccccc", linewidth=0.6, alpha=0.9)
-    ax.set_ylim(bottom=0)
-    ax.set_xlabel("Elapsed time (s)", fontsize=16)
-    ax.tick_params(axis="both", labelsize=14)
-    for spine in ("top", "right"):
-        ax.spines[spine].set_visible(False)
-    for spine in ("left", "bottom"):
-        ax.spines[spine].set_color("#888888")
-    return legend_elements
+    for spine in ax.spines.values():
+        spine.set_color("#333333")
 
+    ax.legend(handlelength=3, **legend_kwargs)
+    ax.xaxis.set_major_locator(MaxNLocator(integer=True))
+    # No tight_layout: it would shrink the axes to fit the outside legend;
+    # bbox_inches='tight' below keeps the legend in frame instead.
 
-def plot_consistency(consistency: str, ermes_archive: Path,
-                     enoki_archives: dict[str, Path], output_dir: Path,
-                     mode: str, bucket_seconds: float, duration_s: float) -> Path:
-    dfs = load_ermes_dataframes(ermes_archive, bucket_seconds)
-    labels = [f"Ermes {consistency} writer", f"Ermes {consistency} reader"]
-    for experiment_type, archive in enoki_archives.items():
-        dfs += load_enoki_dataframes(archive, bucket_seconds)
-        labels += [f"Enoki {experiment_type} writer", f"Enoki {experiment_type} reader"]
-
-    max_groups = math.ceil(duration_s / bucket_seconds)
-
-    fig, ax = plt.subplots(figsize=(10, 4))
-    fig.patch.set_facecolor("white")
-    if mode == "bar":
-        legend_elements = draw_bars(ax, consistency, dfs, labels, max_groups, bucket_seconds)
-    else:
-        legend_elements = draw_lines(ax, dfs, labels, max_groups, bucket_seconds)
-
-    ax.legend(handles=legend_elements, facecolor="white", edgecolor="gray",
-              loc="upper left", bbox_to_anchor=(1.01, 1.0))
-    ax.set_ylabel("Latency (ms)", fontsize=16)
-    fig.tight_layout()
-
-    target_dir = output_dir / consistency
-    (target_dir / "pdf").mkdir(parents=True, exist_ok=True)
-    name = f"{OUTPUT_NAME}_{mode}_{bucket_seconds:g}s"
-    png_path = target_dir / f"{name}.png"
-    pdf_path = target_dir / "pdf" / f"{name}.pdf"
-    fig.savefig(png_path, dpi=300, bbox_inches="tight", facecolor="white")
+    # Non-default granularities get a suffix so they don't overwrite the main figure.
+    base = OUTPUT_NAME
+    if bucket_seconds != EPOCH_SECONDS:
+        base += f"_{bucket_seconds:g}s"
+    (output_dir / "pdf").mkdir(parents=True, exist_ok=True)
+    png_path = output_dir / f"{base}.png"
+    pdf_path = output_dir / "pdf" / f"{base}.pdf"
+    fig.savefig(png_path, dpi=300, facecolor="white", bbox_inches="tight")
     fig.savefig(pdf_path, bbox_inches="tight", facecolor="white")
     plt.close(fig)
     return pdf_path
@@ -167,41 +185,29 @@ def plot_consistency(consistency: str, ermes_archive: Path,
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Compare Ermes eventual/sequential latency with the Enoki traces."
+        description="Compare Ermes sequential/eventual latency with the Enoki traces."
     )
-    parser.add_argument("--mode", choices=("bar", "line"), default="bar",
-                        help="Grouped bars per time window, or one line per client (default: bar).")
-    parser.add_argument("--bucket-seconds", type=float,
-                        default=data_processor.ROUND_DURATION_S,
+    parser.add_argument("--bucket-seconds", type=float, default=EPOCH_SECONDS,
                         help="Width of the averaging window in seconds "
-                             f"(default: {data_processor.ROUND_DURATION_S:g}, one client round).")
-    parser.add_argument("--duration", type=float, default=None,
-                        help="Seconds of experiment shown (default: 90 for bars, 150 for lines).")
+                             f"(default: {EPOCH_SECONDS:g}, one epoch).")
+    parser.add_argument("--max-epochs", type=float, default=10,
+                        help="Number of epochs shown (default: 10, the whole run).")
     args = parser.parse_args()
     if args.bucket_seconds <= 0:
         parser.error("--bucket-seconds must be greater than zero")
-    duration_s = args.duration or (90.0 if args.mode == "bar" else 150.0)
 
     base_dir = Path(inspect.getfile(inspect.currentframe())).resolve().parent
     data_dir = (base_dir / config.data_dir).resolve()
     output_dir = (base_dir / config.out_dir / "enoki_comparison").resolve()
 
-    enoki_archives = {}
-    for experiment_type, archive in enoki.find_archives(data_dir / "enoki"):
-        if experiment_type in enoki_archives:
-            raise ValueError(f"More than one Enoki {experiment_type} archive found")
-        enoki_archives[experiment_type] = archive
-    missing = {"cloud", "replicated"} - enoki_archives.keys()
-    if missing:
-        parser.error(f"Missing Enoki archives for: {', '.join(sorted(missing))}")
-    enoki_archives = {k: enoki_archives[k] for k in ("cloud", "replicated")}
+    series = collect_series(data_dir, args.bucket_seconds)
 
-    for consistency in CONSISTENCY_MODELS:
-        archive = find_single_zip(data_dir / "enoki_comparison" / consistency)
-        print(f"Processing {archive}...")
-        pdf_path = plot_consistency(consistency, archive, enoki_archives, output_dir,
-                                    args.mode, args.bucket_seconds, duration_s)
-        print(f"Saved {pdf_path}")
+    # Eight lines: the legend goes below the axes, in two columns.
+    legend_kwargs = dict(loc="upper center", bbox_to_anchor=(0.5, -0.22), ncol=2,
+                         fontsize=10, framealpha=0.9)
+    pdf_path = plot_comparison(series, output_dir, args.bucket_seconds,
+                               args.max_epochs, legend_kwargs=legend_kwargs)
+    print(f"Saved {pdf_path}")
 
 
 if __name__ == "__main__":

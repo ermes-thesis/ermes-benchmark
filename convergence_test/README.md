@@ -139,19 +139,19 @@ with the Enoki cloud and replicated traces, run:
 cd code && python3 enoki_comparison.py
 ```
 
-Each figure shows six series: Ermes writer/reader and the Enoki cloud and
-replicated writer/reader. Options:
+A single line plot, styled like `micro_bench/round_graph_generator.py`, shows
+eight series: Ermes writer/reader for both consistency models and the Enoki
+cloud and replicated writer/reader. Color and marker identify the system, the
+line style the Ermes consistency (sequential solid, eventual dashed; Enoki
+lines are solid), and hollow markers the reading client. Options:
 
-- `--mode bar|line`: grouped bars per time window (default) or one line per
-  client over elapsed time.
-- `--bucket-seconds N`: width of the averaging window (default: 15, one client
-  round), e.g. `--bucket-seconds 1`.
-- `--duration S`: seconds of experiment shown (default: 90 for bars, i.e. six
-  15 s epochs, and 150 for lines).
+- `--bucket-seconds N`: width of the averaging window (default: 15, one
+  epoch), e.g. `--bucket-seconds 1`. The x axis is always in epochs.
+- `--max-epochs E`: number of epochs shown (default: 10, the whole run).
 
-Figures are written to `output_img/enoki_comparison/{eventual,sequential}/` as
-`execution_time_analysis_<mode>_<bucket>s.{png,pdf}`, so different settings
-don't overwrite each other.
+The figure is written to `output_img/enoki_comparison/execution_time_analysis.png`
+and `output_img/enoki_comparison/pdf/execution_time_analysis.pdf`; a
+non-default `--bucket-seconds` adds a `_<N>s` suffix to the file name.
 
 ## Heterogeneous latency plot
 
